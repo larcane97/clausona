@@ -667,3 +667,204 @@ describe("doctor and a profile's plugin list", () => {
     expect(pluginIssues(await issuesOf(h, "claude:play"))).toEqual([]);
   });
 });
+
+describe("known_marketplaces.json across Claude profiles", () => {
+  type Harness = Awaited<ReturnType<typeof setup>>;
+  type Known = Record<string, Record_>;
+
+  const knownPath = (dir: string) => path.join(dir, "plugins", "known_marketplaces.json");
+  const readKnown = (dir: string): Known => JSON.parse(readFileSync(knownPath(dir), "utf8"));
+  const writeKnown = (dir: string, known: Known) => writeFileSync(knownPath(dir), JSON.stringify(known, null, 2));
+  const location = (dir: string, name: string) => path.join(dir, "plugins", "marketplaces", name);
+
+  /** `setup`, with each profile reaching the primary's marketplaces through a link, as setupPluginsDir makes it. */
+  async function shared() {
+    const h = await setup();
+    const marketplaces = path.join(h.dirs.primary, "plugins", "marketplaces");
+    mkdirSync(marketplaces);
+    for (const dir of [h.dirs.work, h.dirs.play]) {
+      symlinkSync(marketplaces, path.join(dir, "plugins", "marketplaces"), "junction");
+    }
+    return h;
+  }
+
+  /** A folder under the primary's plugins/marketplaces, as a clone leaves it. */
+  function clone(h: Harness, name: string, { manifest = true, origin = "" } = {}) {
+    const dir = location(h.dirs.primary, name);
+    mkdirSync(path.join(dir, ".claude-plugin"), { recursive: true });
+    if (manifest) writeFileSync(path.join(dir, ".claude-plugin", "marketplace.json"), JSON.stringify({ name }));
+    if (origin) {
+      mkdirSync(path.join(dir, ".git"));
+      writeFileSync(path.join(dir, ".git", "config"), `[remote "origin"]\n\turl = ${origin}\n`);
+    }
+  }
+
+  const origin = "https://github.com/example/tools.git";
+  const source = { source: "github", repo: "example/tools" };
+
+  /** The entry Claude Code writes in `dir` for a marketplace it cloned from GitHub. */
+  const cloned = (dir: string, name: string): Record_ => ({
+    source,
+    installLocation: location(dir, name),
+    lastUpdated: at(0),
+  });
+
+  /** The entry clausona used to write from a folder's .git/config, which Claude Code rejects. */
+  const flat = (dir: string, folder: string): Record_ => ({
+    ...source,
+    installLocation: location(dir, folder),
+    lastUpdated: at(0),
+  });
+
+  /** A marketplace in a folder of the user's own, and the entry Claude Code writes for it. */
+  function local(h: Harness, name: string, kind: "directory" | "file" = "directory") {
+    const folder = path.join(h.home, "src", name);
+    const manifest = path.join(folder, ".claude-plugin", "marketplace.json");
+    mkdirSync(path.dirname(manifest), { recursive: true });
+    writeFileSync(manifest, JSON.stringify({ name }));
+    const entry = {
+      source: { source: kind, path: kind === "file" ? manifest : folder },
+      installLocation: folder,
+      lastUpdated: at(0),
+    };
+    return { folder, entry };
+  }
+
+  it.each([
+    "directory",
+    "file",
+  ] as const)("brings a %s marketplace to a profile that never added it, with the plugin from it", async (kind) => {
+    const h = await shared();
+    const { primary, work, play } = h.dirs;
+    const { entry } = local(h, "my-plugins", kind);
+    h.cache("p", "1.0.0");
+    writeKnown(work, { "my-plugins": entry });
+    h.write(work, { "p@my-plugins": [h.record(work, "p", "1.0.0", 0)] });
+
+    expect(await h.sync(play)).toMatchObject({ ok: true });
+
+    expect(readKnown(play)).toEqual({ "my-plugins": entry });
+    expect(h.read(play)).toEqual({ "p@my-plugins": [h.record(play, "p", "1.0.0", 0)] });
+    expect(await h.sync(play)).toEqual({ ok: true, changed: false });
+    expect(await h.sync(primary)).toMatchObject({ ok: true });
+    expect(readKnown(primary)).toEqual({ "my-plugins": entry });
+  });
+
+  it("copies only the local marketplaces the plugin list names and whose path is still there", async () => {
+    const h = await shared();
+    const { work, play } = h.dirs;
+    const used = local(h, "my-plugins");
+    const gone = local(h, "gone");
+    const unused = local(h, "unused");
+    rmSync(gone.folder, { recursive: true });
+    h.cache("p", "1.0.0");
+    writeKnown(work, { "my-plugins": used.entry, gone: gone.entry, unused: unused.entry });
+    h.write(work, {
+      "p@my-plugins": [h.record(work, "p", "1.0.0", 0)],
+      "p@gone": [h.record(work, "p", "1.0.0", 0)],
+    });
+
+    await h.sync(play);
+
+    expect(readKnown(play)).toEqual({ "my-plugins": used.entry });
+    // The plugin list is synced as before, a plugin of the missing marketplace with it.
+    expect(Object.keys(h.read(play))).toEqual(["p@my-plugins", "p@gone"]);
+  });
+
+  // `add` used to hand the primary a local marketplace with a path of the primary's, where nothing is.
+  it("takes no local entry whose installLocation was moved under a profile's marketplaces", async () => {
+    const h = await shared();
+    const { primary, work, play } = h.dirs;
+    const { entry } = local(h, "my-plugins");
+    h.cache("p", "1.0.0");
+    writeKnown(primary, { "my-plugins": { ...entry, installLocation: location(primary, "my-plugins") } });
+    writeKnown(work, { "my-plugins": entry });
+    h.write(work, { "p@my-plugins": [h.record(work, "p", "1.0.0", 0)] });
+
+    await h.sync(play);
+    expect(readKnown(play)).toEqual({ "my-plugins": entry });
+    await h.sync(primary);
+    expect(readKnown(primary)).toEqual({ "my-plugins": entry });
+  });
+
+  // A source can name a manifest elsewhere in its repository, so the folder may hold none where
+  // Claude Code looks by default. That another profile registered it is enough.
+  it.each([true, false])("registers a folder as another profile has it (default manifest: %s)", async (manifest) => {
+    const h = await shared();
+    const { work, play } = h.dirs;
+    clone(h, "tools", { manifest });
+    writeKnown(work, { tools: cloned(work, "tools") });
+
+    await h.sync(play);
+
+    expect(readKnown(play)).toEqual({ tools: cloned(play, "tools") });
+  });
+
+  it("writes no entry for a folder that is no marketplace, nor for one without a source", {
+    timeout: SPAWNING_TEST_TIMEOUT_MS,
+  }, async () => {
+    const h = await shared();
+    const { work } = h.dirs;
+    // What Claude Code clones into holds a manifest and a remote, like the marketplace itself.
+    clone(h, "tools..clone", { origin });
+    clone(h, "leftover", { manifest: false, origin });
+    clone(h, "no-remote");
+
+    await h.sync(work);
+
+    expect(readKnown(work)).toEqual({});
+    // Nor does doctor ask for a repair that would add none of them.
+    const result = (await h.service.doctorProfiles()).find((profile) => profile.name === "claude:work");
+    expect(result?.issues.map((issue) => issue.kind)).not.toContain("plugins_out_of_sync");
+  });
+
+  it.each([
+    ["git@github.com:example/tools.git", source],
+    ["https://git.example.com/example/tools.git", { source: "git", url: "https://git.example.com/example/tools.git" }],
+  ])("writes the source it reads from .git/config (%s) as an object", async (url, expected) => {
+    const h = await shared();
+    const { work } = h.dirs;
+    clone(h, "tools", { origin: url });
+
+    await h.sync(work);
+
+    expect(readKnown(work)).toEqual({
+      tools: { source: expected, installLocation: location(work, "tools"), lastUpdated: expect.any(String) },
+    });
+    expect(await h.sync(work)).toEqual({ ok: true, changed: false });
+  });
+
+  it("removes entries with a string source, and no other profile takes them up", async () => {
+    const h = await shared();
+    const { work, play } = h.dirs;
+    clone(h, "tools", { origin });
+    clone(h, "tools..clone", { origin });
+    const mine = local(h, "mine").entry;
+    writeKnown(work, {
+      "tools..clone": flat(work, "tools..clone"),
+      tools: flat(work, "tools"),
+      mine: { ...mine, source: "directory" },
+    });
+
+    await h.sync(play);
+    expect(readKnown(play)).toEqual({ tools: expect.objectContaining({ source }) });
+    await h.sync(work);
+    expect(readKnown(work)).toEqual({ tools: expect.objectContaining({ source }) });
+  });
+
+  it("hands the primary an added profile's local marketplace as it is, and none with a string source", {
+    timeout: SPAWNING_TEST_TIMEOUT_MS,
+  }, async () => {
+    const h = await shared();
+    const { primary } = h.dirs;
+    const old = path.join(h.home, ".claude-old");
+    mkdirSync(path.join(old, "plugins"), { recursive: true });
+    writeFileSync(path.join(old, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "o@example.com" } }));
+    const { entry } = local(h, "my-plugins");
+    writeKnown(old, { "my-plugins": entry, tools: flat(old, "tools") });
+
+    await h.service.addProfile({ tool: "claude", name: "old", fromPath: old });
+
+    expect(readKnown(primary)).toEqual({ "my-plugins": entry });
+  });
+});

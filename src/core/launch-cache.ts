@@ -271,10 +271,11 @@ export function pluginSyncStampPath(configDir: string): string {
  * - its parent's mtime changes, so the sync is due, and every `_sync-plugins` run drops
  * claude's launch script so the next launch lists it. Nor a profile added after the list was
  * made: adding one saves profiles.json, which drops the script. It also reads other profiles'
- * known_marketplaces.json, but only for a marketplace on disk that the profile's JSON lacks -
- * and that marketplace appearing is already a change to the listing - and the record of each
- * profile's list it keeps beside it, which only a sync writes. A path that does not exist is
- * never due.
+ * known_marketplaces.json, but only for what the profile's JSON lacks: a marketplace on disk,
+ * whose appearing is already a change to the listing, or a local one its plugin list names,
+ * which a change to that list brings. A local marketplace's own path coming back is not
+ * watched. Nor is the record of each profile's list it keeps beside it, which only a sync
+ * writes. A path that does not exist is never due.
  */
 export function pluginSyncWatchList(
   configDir: string,

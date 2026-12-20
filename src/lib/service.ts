@@ -123,6 +123,25 @@ function isManagedMarketplace(entry: unknown, configDir: string): boolean {
   return location.startsWith(path.join(configDir, "plugins", "marketplaces") + path.sep);
 }
 
+/**
+ * Whether a known_marketplaces.json entry has the `source` object Claude Code requires. Over one
+ * with a string there, or nothing, it rejects the whole file, and no marketplace can be added.
+ */
+function hasSourceObject(entry: unknown): entry is Record<string, unknown> & { source: Record<string, unknown> } {
+  const source = (entry as { source?: unknown } | null | undefined)?.source;
+  return typeof source === "object" && source !== null && !Array.isArray(source);
+}
+
+/**
+ * Whether an entry's marketplace is a folder or file of the user's own, which Claude Code reads
+ * where it is rather than cloning it under plugins/marketplaces.
+ */
+function isLocalMarketplace(entry: unknown): entry is { source: { source: string; path: string } } {
+  if (!hasSourceObject(entry)) return false;
+  const { source, path: location } = entry.source;
+  return (source === "directory" || source === "file") && typeof location === "string";
+}
+
 const CLAUSONA_DIR = path.join(homedir(), ".clausona");
 const REGISTRY_PATH = path.join(CLAUSONA_DIR, "profiles.json");
 const USAGE_PATH = path.join(CLAUSONA_DIR, "usage.json");
@@ -1107,12 +1126,81 @@ async function writeJsonIfChanged(targetPath: string, value: unknown): Promise<b
   return true;
 }
 
+const readKnownMarketplaces = (configDir: string) =>
+  readJson<Record<string, unknown>>(path.join(configDir, "plugins", "known_marketplaces.json"), {});
+
+/** The config dirs of the registered Claude profiles. */
+function claudeConfigDirs(registry: Registry | null): string[] {
+  return Object.values(registry?.profiles ?? {}).flatMap((profile) =>
+    profile?.tool === "claude" && typeof profile.configDir === "string" ? [profile.configDir] : [],
+  );
+}
+
+/** The `source` of the marketplace cloned into `folder`, as its .git/config tells it, or null. */
+async function gitOriginSource(folder: string) {
+  const gitConfig = await readFile(path.join(folder, ".git", "config"), "utf8").catch(() => "");
+  const url = gitConfig.match(/\[remote "origin"\][^[]*url\s*=\s*(.+)/)?.[1]?.trim();
+  if (!url) return null;
+  const repo = url.match(/github\.com[:/](.+?)(?:\.git)?$/)?.[1];
+  return repo ? { source: "github", repo } : { source: "git", url };
+}
+
+/**
+ * The entry the sync writes, less its installLocation, for a folder under plugins/marketplaces
+ * that a profile's known_marketplaces.json lacks: as another profile registered it, else from
+ * the folder's own manifest and .git/config. Null when it writes none.
+ */
+async function folderMarketplaceEntry(folder: string, registry: Registry | null) {
+  const name = path.basename(folder);
+  // Claude Code clones into `<name>..clone` first, and that folder has a manifest too.
+  if (name.includes("..")) return null;
+  for (const configDir of claudeConfigDirs(registry)) {
+    const entry = (await readKnownMarketplaces(configDir))[name];
+    // A local one of the same name is not this folder: see addLocalMarketplaces.
+    if (hasSourceObject(entry) && !isLocalMarketplace(entry)) return entry;
+  }
+  if (!(await exists(path.join(folder, ".claude-plugin", "marketplace.json")))) return null;
+  const source = await gitOriginSource(folder);
+  return source && { source, lastUpdated: new Date().toISOString() };
+}
+
+/**
+ * Registers each local marketplace that the profile's plugin list names and its
+ * known_marketplaces.json lacks, as another profile has it. No folder under plugins/marketplaces
+ * brings such a one in, while the plugin sync does bring its plugins, which Claude Code would
+ * then list and fail to load. The entry is copied unchanged, its paths being the user's own.
+ * Passed over: one whose path is gone, and one whose installLocation was moved under that
+ * profile's plugins/marketplaces, as `add` used to do in the primary.
+ */
+async function addLocalMarketplaces(configDir: string, registry: Registry | null, wrote: () => void): Promise<void> {
+  const { installs } = await readInstallsFile(installsPath(configDir));
+  // A plugin's id is `<plugin>@<marketplace>`.
+  const named = new Set(Object.keys(installs ?? {}).map((id) => id.slice(id.lastIndexOf("@") + 1)));
+  const known = await readKnownMarketplaces(configDir);
+  let added = false;
+  for (const name of named) {
+    if (Object.hasOwn(known, name)) continue;
+    for (const peer of claudeConfigDirs(registry)) {
+      const entry = (await readKnownMarketplaces(peer))[name];
+      if (!isLocalMarketplace(entry) || isManagedMarketplace(entry, peer)) continue;
+      if (!(await stat(entry.source.path).catch(() => null))) continue;
+      known[name] = entry;
+      added = true;
+      break;
+    }
+  }
+  if (!added) return;
+  await writeJson(path.join(configDir, "plugins", "known_marketplaces.json"), known);
+  wrote();
+}
+
 /**
  * Rewrites a profile's known_marketplaces.json and installed_plugins.json so every path in
  * them points into its own config dir, and drops what is no longer on disk. The plugin list is
  * also kept in step with every other Claude profile's (see syncSharedInstalls): an install,
- * update or uninstall made in any of them reaches this one. Never rejects: it runs on the way
- * to starting Claude, and a failure must not stop that.
+ * update or uninstall made in any of them reaches this one, and so does a local marketplace
+ * one of its plugins comes from. An entry Claude Code would reject goes too. Never rejects: it
+ * runs on the way to starting Claude, and a failure must not stop that.
  */
 export async function syncPluginsJson(configDir: string, primarySource: string): Promise<PluginSyncResult> {
   let changed = false;
@@ -1127,14 +1215,16 @@ export async function syncPluginsJson(configDir: string, primarySource: string):
     // Sync known_marketplaces.json
     const syncedKnown: Record<string, unknown> = {};
     for (const [name, entry] of Object.entries(knownJson)) {
-      const e = entry as Record<string, unknown>;
-      if (!isManagedMarketplace(e, configDir)) {
-        syncedKnown[name] = e; // registered by the user from their own path — carry through
+      // Dropped, since Claude Code rejects the whole file over it. Its folder, if it is a
+      // marketplace's, is registered again below.
+      if (!hasSourceObject(entry)) continue;
+      if (!isManagedMarketplace(entry, configDir)) {
+        syncedKnown[name] = entry; // registered by the user from their own path — carry through
         continue;
       }
       if (!onDisk.has(name)) continue; // in JSON but not on disk → drop
       syncedKnown[name] = {
-        ...e,
+        ...entry,
         installLocation: path.join(configDir, "plugins", "marketplaces", name),
       };
     }
@@ -1142,55 +1232,9 @@ export async function syncPluginsJson(configDir: string, primarySource: string):
     const registry = await loadRegistry();
     for (const name of onDisk) {
       if (syncedKnown[name]) continue; // already handled above
-      // On disk but not in JSON — look up metadata from registered profiles
-      let found: Record<string, unknown> | null = null;
-      if (registry) {
-        for (const profile of Object.values(registry.profiles)) {
-          const otherKnown = await readJson<Record<string, unknown>>(
-            path.join(profile.configDir, "plugins", "known_marketplaces.json"),
-            {},
-          );
-          if (otherKnown[name]) {
-            found = otherKnown[name] as Record<string, unknown>;
-            break;
-          }
-        }
-      }
-
-      if (found) {
-        syncedKnown[name] = {
-          ...found,
-          installLocation: path.join(configDir, "plugins", "marketplaces", name),
-        };
-        continue;
-      }
-
-      // Try reading .git/config for source metadata
-      let sourceInfo: Record<string, unknown> = {};
-      try {
-        const gitConfig = await readFile(
-          path.join(primarySource, "plugins", "marketplaces", name, ".git", "config"),
-          "utf8",
-        );
-        const remoteSection = gitConfig.match(/\[remote "origin"\][^[]*url\s*=\s*(.+)/);
-        if (remoteSection) {
-          const url = remoteSection[1].trim();
-          const ghMatch = url.match(/github\.com[:/](.+?)(?:\.git)?$/);
-          if (ghMatch) {
-            sourceInfo = { source: "github", repo: ghMatch[1] };
-          } else {
-            sourceInfo = { source: "git", url };
-          }
-        }
-      } catch {
-        // .git/config not readable — create minimal entry
-      }
-
-      syncedKnown[name] = {
-        ...sourceInfo,
-        installLocation: path.join(configDir, "plugins", "marketplaces", name),
-        lastUpdated: new Date().toISOString(),
-      };
+      const entry = await folderMarketplaceEntry(path.join(marketplacesDir, name), registry);
+      if (!entry) continue;
+      syncedKnown[name] = { ...entry, installLocation: path.join(configDir, "plugins", "marketplaces", name) };
     }
 
     if (await writeJsonIfChanged(knownPath, syncedKnown)) changed = true;
@@ -1201,17 +1245,19 @@ export async function syncPluginsJson(configDir: string, primarySource: string):
     const sharers = await installSharers(configDir, primarySource, registry);
     if (sharers === null) {
       await syncOwnInstalls(configDir, primarySource, wrote);
-      return { ok: true, changed };
+    } else {
+      const release = await acquireFileLock(PLUGIN_INSTALLS_LOCK_PATH, PLUGIN_INSTALLS_LOCK);
+      if (!release) {
+        return { ok: false, changed, error: `another clausona process held ${PLUGIN_INSTALLS_LOCK_PATH}` };
+      }
+      try {
+        await syncSharedInstalls(primarySource, sharers, wrote);
+      } finally {
+        await release();
+      }
     }
-    const release = await acquireFileLock(PLUGIN_INSTALLS_LOCK_PATH, PLUGIN_INSTALLS_LOCK);
-    if (!release) {
-      return { ok: false, changed, error: `another clausona process held ${PLUGIN_INSTALLS_LOCK_PATH}` };
-    }
-    try {
-      await syncSharedInstalls(primarySource, sharers, wrote);
-    } finally {
-      await release();
-    }
+    // After the installs, which may just have brought in a plugin from one.
+    await addLocalMarketplaces(configDir, registry, wrote);
     return { ok: true, changed };
   } catch (error) {
     // Never block Claude from launching - but say it failed, so the sync is not stamped done.
@@ -1672,12 +1718,11 @@ async function mergePluginFiles(profilePluginsDir: string, primaryPluginsDir: st
     const dstKnown = await readJson<Record<string, unknown>>(dstKnownPath, {});
     let changed = false;
     for (const [name, entry] of Object.entries(srcKnown)) {
-      if (dstKnown[name]) continue;
-      const e = entry as Record<string, unknown>;
-      dstKnown[name] = {
-        ...e,
-        installLocation: path.join(primaryPluginsDir, "marketplaces", name),
-      };
+      if (dstKnown[name] || !hasSourceObject(entry)) continue;
+      // A local marketplace's installLocation is the user's own path, not one to move.
+      dstKnown[name] = isLocalMarketplace(entry)
+        ? entry
+        : { ...entry, installLocation: path.join(primaryPluginsDir, "marketplaces", name) };
       changed = true;
     }
     if (changed) await writeJson(dstKnownPath, dstKnown);
@@ -2882,7 +2927,9 @@ export async function doctorProfiles(
 
         let pluginsOutOfSync = false;
         for (const name of onDisk) {
-          if (!knownJson[name]) {
+          if (knownJson[name]) continue;
+          // Only a folder the sync would register: not a clone in progress, say.
+          if (await folderMarketplaceEntry(path.join(profilePlugins, "marketplaces", name), registry)) {
             pluginsOutOfSync = true;
             break;
           }

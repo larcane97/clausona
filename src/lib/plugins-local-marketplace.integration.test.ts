@@ -49,19 +49,27 @@ function seed(marketplaces: Marketplace[]) {
   writeFileSync(path.join(work, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "w@x" } }));
 
   const known: Record<string, unknown> = {};
+  const inPrimary: Record<string, unknown> = {};
   for (const m of marketplaces) {
     const location = m.installLocation({ configDir: work, home: currentHome });
-    known[m.name] = { source: "github", repo: `example/${m.name}`, installLocation: location };
-    // A managed marketplace exists as a directory in both config dirs; a path-registered
-    // one lives wherever the user put it.
+    const entry = {
+      source: { source: "github", repo: `example/${m.name}` },
+      installLocation: location,
+      lastUpdated: "2026-10-01T12:00:00.000Z",
+    };
+    known[m.name] = entry;
+    mkdirSync(location, { recursive: true });
+    // A managed marketplace is cloned into both config dirs, with its manifest, and the primary
+    // lists it too; a path-registered one lives wherever the user put it.
     if (location.startsWith(path.join(work, "plugins", "marketplaces"))) {
-      mkdirSync(location, { recursive: true });
-      mkdirSync(path.join(primary, "plugins", "marketplaces", m.name), { recursive: true });
-    } else {
-      mkdirSync(location, { recursive: true });
+      const clone = path.join(primary, "plugins", "marketplaces", m.name);
+      mkdirSync(path.join(clone, ".claude-plugin"), { recursive: true });
+      writeFileSync(path.join(clone, ".claude-plugin", "marketplace.json"), JSON.stringify({ name: m.name }));
+      inPrimary[m.name] = { ...entry, installLocation: clone };
     }
   }
   writeFileSync(path.join(work, "plugins", "known_marketplaces.json"), JSON.stringify(known, null, 2));
+  writeFileSync(path.join(primary, "plugins", "known_marketplaces.json"), JSON.stringify(inPrimary, null, 2));
 
   const registry: Registry = {
     version: 2,
@@ -139,14 +147,14 @@ describe("syncPluginsJson and a marketplace registered by local path", () => {
     expect(Object.keys(known).sort()).toEqual(["internal-wiki", "official"]);
     // Its location is the user's, not one clausona may rewrite.
     expect(known["internal-wiki"].installLocation).toBe(path.join(currentHome, "repos/internal/wiki"));
-    expect(known["internal-wiki"].repo).toBe("example/internal-wiki");
+    expect(known["internal-wiki"].source.repo).toBe("example/internal-wiki");
   });
 
   it("still drops an entry that claims a managed path with no directory behind it", async () => {
     const { primary, work } = seed([managed("official")]);
     const knownPath = path.join(work, "plugins", "known_marketplaces.json");
     const known = JSON.parse(readFileSync(knownPath, "utf8"));
-    known.ghost = { installLocation: path.join(work, "plugins", "marketplaces", "ghost") };
+    known.ghost = { ...known.official, installLocation: path.join(work, "plugins", "marketplaces", "ghost") };
     writeFileSync(knownPath, JSON.stringify(known));
 
     vi.resetModules();
