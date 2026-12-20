@@ -183,7 +183,11 @@ links to it — including API profiles, whose endpoint the key it prints would t
 
 A marketplace registered from a path of your own — rather than installed under
 `plugins/marketplaces/` — is left alone. clausona neither reports it as drift nor
-rewrites its location, so `clausona repair` keeps the registration intact.
+rewrites its location, so `clausona repair` keeps the registration intact. A Claude profile
+whose plugin list names a `directory` or `file` marketplace it never added gets the entry,
+unchanged, from a profile that did, as long as the path is still there. The sync also removes
+an entry whose `source` is not an object, over which Claude Code rejects the whole
+`known_marketplaces.json`.
 
 Shared links are created from the primary's contents at the time a profile is set up, so
 a directory the tool introduces in a later version does not reach profiles that already
